@@ -1314,6 +1314,292 @@ async function renderBracket() {
 }
 
 // ============================ HALL OF FAME ================================
+// ================================ RACE =====================================
+// The table replayed gameweek by gameweek (bump chart), the Division A v B
+// battle from cross-division fixtures, and an all-play-all table across all
+// teams. Everything comes from /api/custom/race - nothing is computed here
+// beyond drawing.
+let raceTab = sessionStorage.getItem("raceTab") || "race";
+let raceScope = localStorage.getItem("raceScope") || "";   // "A" | "B" | "combined"
+let raceUpto = null;      // index into gameweeks the chart is drawn up to (null = latest)
+let raceTimer = null;
+let raceHover = null;     // entry id under the pointer
+
+function stopRaceReplay() { if (raceTimer) { clearInterval(raceTimer); raceTimer = null; } }
+
+const ordinal = (n) => n + (["th", "st", "nd", "rd"][(n % 100 - 20) % 10] || ["th", "st", "nd", "rd"][n % 100] || "th");
+
+views.race = async function () {
+  const token = renderToken;
+  stopRaceReplay();
+  app().innerHTML = "<h2>Race</h2>" + loadingHtml();
+  let data;
+  try { data = await api(withSeason("/api/custom/race")); }
+  catch (e) {
+    const msg = await friendlyErrorHtml("Couldn't load the race - " + e.message);
+    if (token === renderToken) app().innerHTML = "<h2>Race</h2>" + msg;
+    return;
+  }
+  if (token !== renderToken) return;
+  const aName = data.division_a_name || "Division A", bName = data.division_b_name || "Division B";
+  if (!data.gameweeks || !data.gameweeks.length) {
+    app().innerHTML = '<h2>Race</h2><p class="empty">No finished gameweeks yet - the race starts once the first results are in.</p>';
+    return;
+  }
+  if (!raceScope) {
+    const mine = data.managers.find((m) => String(m.entry_id) === String(myEntryId));
+    raceScope = mine ? mine.division : "A";
+  }
+  const tabBtn = (key, label) => `<button class="seg-btn${raceTab === key ? " active" : ""}" data-race-tab="${key}">${label}</button>`;
+  app().innerHTML = help("Race", `<p><b>League race</b> replays the table after every finished gameweek - press ▶ to watch it unfold, or drag the slider.</p>
+      <p><b>${esc(aName)} v ${esc(bName)}</b> keeps score of every cross-division game, plus which division averaged more each week.</p>
+      <p><b>All-play-all</b> imagines everyone playing everyone every week. It strips out fixture luck: <i>Luck</i> is your real H2H points minus what an average opponent each week would have given you.</p>`) + `
+    <h2>Race</h2>
+    <div class="seg">${tabBtn("race", "🏁 League race")}${tabBtn("battle", `⚔️ ${esc(aName)} v ${esc(bName)}`)}${tabBtn("allplay", "🌐 All-play-all")}</div>
+    <div id="raceBody"></div>`;
+  app().querySelectorAll("[data-race-tab]").forEach((b) => b.onclick = () => {
+    raceTab = b.dataset.raceTab; sessionStorage.setItem("raceTab", raceTab);
+    stopRaceReplay(); views.race();
+  });
+  const body = el("raceBody");
+  if (raceTab === "battle") return renderBattle(body, data, aName, bName);
+  if (raceTab === "allplay") return renderAllPlay(body, data, aName, bName);
+  renderLeagueRace(body, data, aName, bName, token);
+};
+
+function renderLeagueRace(body, data, aName, bName, token) {
+  const gws = data.gameweeks;
+  if (raceUpto === null || raceUpto >= gws.length) raceUpto = gws.length - 1;
+  const scopeBtn = (key, label) => `<button class="seg-btn${raceScope === key ? " active" : ""}" data-scope="${key}">${esc(label)}</button>`;
+  body.innerHTML = `
+    <div class="race-controls">
+      <div class="seg seg-sm">${scopeBtn("A", aName)}${scopeBtn("B", bName)}${scopeBtn("combined", "Combined")}</div>
+      <button class="btn race-play" id="racePlay">▶ Replay</button>
+      <input type="range" id="raceSlider" min="0" max="${gws.length - 1}" value="${raceUpto}" aria-label="Gameweek">
+      <span class="race-gw" id="raceGw"></span>
+    </div>
+    <div class="card race-card"><div id="raceChart" class="race-chart"></div><div id="raceTip" class="race-tip"></div></div>
+    <div class="card" id="raceTable"></div>`;
+  body.querySelectorAll("[data-scope]").forEach((b) => b.onclick = () => {
+    raceScope = b.dataset.scope; localStorage.setItem("raceScope", raceScope);
+    stopRaceReplay(); renderLeagueRace(body, data, aName, bName, token);
+  });
+  const slider = el("raceSlider");
+  slider.oninput = () => { stopRaceReplay(); el("racePlay").textContent = "▶ Replay"; raceUpto = Number(slider.value); draw(); };
+  el("racePlay").onclick = () => {
+    if (raceTimer) { stopRaceReplay(); el("racePlay").textContent = "▶ Replay"; return; }
+    raceUpto = raceUpto >= gws.length - 1 ? 0 : raceUpto;
+    el("racePlay").textContent = "⏸ Pause";
+    draw();
+    raceTimer = setInterval(() => {
+      if (token !== renderToken || !el("raceChart")) return stopRaceReplay();
+      if (raceUpto >= gws.length - 1) { stopRaceReplay(); el("racePlay").textContent = "▶ Replay"; return; }
+      raceUpto++; slider.value = raceUpto; draw();
+    }, 450);
+  };
+
+  const combined = raceScope === "combined";
+  const mgrs = data.managers.filter((m) => combined || m.division === raceScope);
+  const rankOf = (m) => combined ? m.rank_combined : m.rank_division;
+  // Colour follows the entity, never its rank: slot by stable entry-id order.
+  const slot = {};
+  if (combined) mgrs.forEach((m) => slot[m.entry_id] = m.division === "A" ? 1 : 2);
+  else mgrs.forEach((m, i) => slot[m.entry_id] = (i % 8) + 1);
+  const me = String(myEntryId || "");
+
+  function draw() {
+    const n = mgrs.length, k = raceUpto;
+    el("raceGw").textContent = `GW${gws[k]}`;
+    // Draw at the container's real width so text stays legible on a phone
+    // instead of a desktop-sized SVG shrunk to fit.
+    const W = Math.max(300, Math.round(el("raceChart").clientWidth || 760));
+    const narrow = W < 560;
+    const rowH = combined ? (narrow ? 20 : 24) : (narrow ? 28 : 34), padT = 14, padB = 26, padL = 26, padR = narrow ? 104 : 170;
+    const maxLabel = narrow ? 11 : 20;
+    const short = (t) => t.length > maxLabel ? t.slice(0, maxLabel - 1).trimEnd() + "…" : t;
+    const H = padT + rowH * (n - 1) + padB;
+    const x = (i) => padL + (gws.length === 1 ? 0 : i * (W - padL - padR) / (gws.length - 1));
+    const y = (r) => padT + (r - 1) * rowH;
+    const focus = raceHover != null ? String(raceHover) : null;
+    let svg = `<svg viewBox="0 0 ${W} ${H}" class="race-svg" role="img" aria-label="Table position by gameweek">`;
+    // recessive grid: one line per rank, gameweek ticks along the bottom
+    for (let r = 1; r <= n; r++) {
+      svg += `<line x1="${padL}" x2="${W - padR}" y1="${y(r)}" y2="${y(r)}" class="race-grid"/>`
+        + `<text x="${padL - 8}" y="${y(r) + 4}" class="race-axis" text-anchor="end">${r}</text>`;
+    }
+    const tickEvery = Math.ceil(gws.length / 12);
+    gws.forEach((g, i) => {
+      if (i % tickEvery === 0 || i === gws.length - 1)
+        svg += `<text x="${x(i)}" y="${H - 6}" class="race-axis" text-anchor="middle">${g}</text>`;
+    });
+    svg += `<line x1="${x(k)}" x2="${x(k)}" y1="${padT - 8}" y2="${H - padB + 6}" class="race-now"/>`;
+    // draw the focused / own line last so it sits on top
+    const order = [...mgrs].sort((a, b) => {
+      const w = (m) => (String(m.entry_id) === focus ? 2 : String(m.entry_id) === me ? 1 : 0);
+      return w(a) - w(b);
+    });
+    for (const m of order) {
+      const ranks = rankOf(m).slice(0, k + 1);
+      if (!ranks.length) continue;
+      const id = String(m.entry_id);
+      const cls = ["race-line", `s${slot[m.entry_id]}`];
+      if (id === me) cls.push("me");
+      if (focus && id !== focus) cls.push("dim");
+      if (focus === id) cls.push("focus");
+      const pts = ranks.map((r, i) => `${x(i).toFixed(1)},${y(r).toFixed(1)}`).join(" ");
+      const end = ranks[ranks.length - 1];
+      svg += `<g class="${cls.join(" ")}" data-id="${id}">
+        <polyline points="${pts}" class="race-hit"/>
+        <polyline points="${pts}"/>
+        <circle cx="${x(ranks.length - 1)}" cy="${y(end)}" r="4.5"/>
+        <text x="${x(ranks.length - 1) + 10}" y="${y(end) + 4}" class="race-label">${esc(short(displayName(m.entry_id, m.manager)))}
+          <tspan class="race-pts">${m.h2h_points[k]}</tspan></text></g>`;
+    }
+    svg += `<rect x="${padL - 10}" y="0" width="${W - padL - padR + 20}" height="${H}" fill="transparent" class="race-overlay"/></svg>`;
+    el("raceChart").innerHTML = svg;
+
+    // hover: nearest gameweek column + nearest rank row -> that manager
+    const svgEl = el("raceChart").querySelector("svg"), tip = el("raceTip");
+    const pick = (ev) => {
+      const pt = svgEl.createSVGPoint(); pt.x = ev.clientX; pt.y = ev.clientY;
+      const p = pt.matrixTransform(svgEl.getScreenCTM().inverse());
+      const i = Math.max(0, Math.min(k, Math.round((p.x - padL) / ((W - padL - padR) / Math.max(1, gws.length - 1)))));
+      const r = Math.max(1, Math.min(n, Math.round((p.y - padT) / rowH) + 1));
+      const m = mgrs.find((mm) => rankOf(mm)[i] === r);
+      return { i, m, p };
+    };
+    svgEl.onpointermove = (ev) => {
+      const { i, m } = pick(ev);
+      if (!m) return;
+      if (raceHover !== m.entry_id) { raceHover = m.entry_id; draw(); return; }
+      const ranks = rankOf(m), prev = i > 0 ? ranks[i - 1] : null, mv = prev ? prev - ranks[i] : 0;
+      tip.innerHTML = `<b>${esc(displayName(m.entry_id, m.manager))}</b><br>GW${gws[i]} · ${ordinal(ranks[i])} · ${m.h2h_points[i]} pts`
+        + (mv ? ` · ${mv > 0 ? "▲" : "▼"}${Math.abs(mv)}` : "");
+      const box = el("raceChart").getBoundingClientRect();
+      tip.style.left = Math.min(ev.clientX - box.left + 14, box.width - 180) + "px";
+      tip.style.top = (ev.clientY - box.top + 14) + "px";
+      tip.style.display = "block";
+    };
+    svgEl.onpointerleave = () => { tip.style.display = "none"; if (raceHover != null) { raceHover = null; draw(); } };
+    renderRaceTable(k);
+  }
+
+  // the accessible twin of the chart: the table as it stood at the slider's gameweek
+  function renderRaceTable(k) {
+    const rows = mgrs.map((m) => {
+      const r = rankOf(m)[k], prev = k > 0 ? rankOf(m)[k - 1] : r;
+      return { m, r, mv: prev - r, pts: m.h2h_points[k] };
+    }).sort((a, b) => a.r - b.r);
+    const label = combined ? "Combined" : raceScope === "A" ? aName : bName;
+    el("raceTable").innerHTML = `<h3>${esc(label)} after GW${gws[k]}</h3>
+      <table><thead><tr><th>#</th><th>Manager</th>${combined ? "<th>Div</th>" : ""}<th class="num">Move</th><th class="num">Pts</th></tr></thead>
+      <tbody>${rows.map(({ m, r, mv, pts }) => `<tr class="${String(m.entry_id) === me ? "mine" : ""}">
+        <td>${r}</td><td><span class="race-key s${slot[m.entry_id]}"></span>${mgrCell({ entry_id: m.entry_id, name: m.manager })}</td>
+        ${combined ? `<td>${m.division}</td>` : ""}
+        <td class="num">${mv > 0 ? `<span class="up">▲${mv}</span>` : mv < 0 ? `<span class="down">▼${-mv}</span>` : '<span class="muted">-</span>'}</td>
+        <td class="num"><b>${pts}</b></td></tr>`).join("")}</tbody></table>`;
+  }
+  draw();
+  let resizeT = null;
+  window.onresize = () => {
+    clearTimeout(resizeT);
+    resizeT = setTimeout(() => { if (token === renderToken && el("raceChart")) draw(); }, 150);
+  };
+}
+
+function renderBattle(body, data, aName, bName) {
+  const b = data.battle, t = b.totals, weeks = b.weeks;
+  const lead = t.a_wins === t.b_wins ? "All square" : `${esc(t.a_wins > t.b_wins ? aName : bName)} lead`;
+  const tile = (title, a, bb, sub) => `<div class="card battle-tile"><div class="muted">${title}</div>
+      <div class="battle-score"><span><i class="race-key s1"></i>${a}</span><span class="muted">-</span><span>${bb}<i class="race-key s2"></i></span></div>
+      ${sub ? `<div class="muted">${sub}</div>` : ""}</div>`;
+  // cumulative cross-division wins: two series, one axis
+  const W = Math.max(300, (body.clientWidth || 800) - 42), H = 220, padL = 34, padR = 16, padT = 14, padB = 26;
+  // every week on the x-axis (a week with no cross games just carries the total on)
+  const crossWeeks = weeks.some((w) => w.matches.length) ? weeks : [];
+  let chart = '<p class="empty">No cross-division games played yet.</p>';
+  if (crossWeeks.length) {
+    const max = Math.max(1, ...crossWeeks.map((w) => Math.max(w.cum_a_wins, w.cum_b_wins)));
+    const x = (i) => padL + (crossWeeks.length === 1 ? 0 : i * (W - padL - padR) / (crossWeeks.length - 1));
+    const y = (v) => padT + (H - padT - padB) * (1 - v / max);
+    const line = (key, s) => `<g class="race-line s${s}"><polyline points="${crossWeeks.map((w, i) => `${x(i)},${y(w[key])}`).join(" ")}"/>
+        ${crossWeeks.map((w, i) => `<circle cx="${x(i)}" cy="${y(w[key])}" r="4"/>`).join("")}</g>`;
+    const step = Math.max(1, Math.ceil(max / 5));
+    let grid = "";
+    for (let v = 0; v <= max; v += step)
+      grid += `<line x1="${padL}" x2="${W - padR}" y1="${y(v)}" y2="${y(v)}" class="race-grid"/><text x="${padL - 8}" y="${y(v) + 4}" class="race-axis" text-anchor="end">${v}</text>`;
+    const tickEvery = Math.ceil(crossWeeks.length / 12);
+    const ticks = crossWeeks.map((w, i) => (i % tickEvery === 0 || i === crossWeeks.length - 1)
+      ? `<text x="${x(i)}" y="${H - 6}" class="race-axis" text-anchor="middle">${w.gameweek}</text>` : "").join("");
+    chart = `<div class="battle-legend"><span><i class="race-key s1"></i>${esc(aName)}</span><span><i class="race-key s2"></i>${esc(bName)}</span></div>
+      <div id="battleChart" class="race-chart"><svg viewBox="0 0 ${W} ${H}" class="race-svg" role="img" aria-label="Cross-division wins, running total">
+      ${grid}${ticks}<line id="battleCross" class="race-now" y1="${padT}" y2="${H - padB}" style="display:none"/>
+      ${line("cum_a_wins", 1)}${line("cum_b_wins", 2)}
+      <rect x="0" y="0" width="${W}" height="${H}" fill="transparent"/></svg></div><div id="battleTip" class="race-tip"></div>`;
+    setTimeout(() => {
+      const svgEl = el("battleChart") && el("battleChart").querySelector("svg");
+      if (!svgEl) return;
+      const tip = el("battleTip"), cross = el("battleCross");
+      svgEl.onpointermove = (ev) => {
+        const pt = svgEl.createSVGPoint(); pt.x = ev.clientX; pt.y = ev.clientY;
+        const p = pt.matrixTransform(svgEl.getScreenCTM().inverse());
+        const i = Math.max(0, Math.min(crossWeeks.length - 1, Math.round((p.x - padL) / ((W - padL - padR) / Math.max(1, crossWeeks.length - 1)))));
+        const w = crossWeeks[i];
+        cross.setAttribute("x1", x(i)); cross.setAttribute("x2", x(i)); cross.style.display = "";
+        tip.innerHTML = `<b>GW${w.gameweek}</b> · this week ${w.a_wins}-${w.b_wins}${w.draws ? ` (${w.draws}D)` : ""}<br>
+          ${esc(aName)} ${w.cum_a_wins} · ${esc(bName)} ${w.cum_b_wins}`;
+        const box = el("battleChart").getBoundingClientRect();
+        tip.style.left = Math.min(ev.clientX - box.left + 14, box.width - 200) + "px";
+        tip.style.top = (ev.clientY - box.top + 14) + "px";
+        tip.style.display = "block";
+      };
+      svgEl.onpointerleave = () => { tip.style.display = "none"; cross.style.display = "none"; };
+    });
+  }
+  const me = String(myEntryId || "");
+  const nm = (id) => { const m = data.managers.find((mm) => mm.entry_id === id); return displayName(id, m ? m.manager : ""); };
+  const rows = [...weeks].reverse().map((w) => {
+    const res = w.matches.map((m) => {
+      const mine = String(m.a_entry) === me || String(m.b_entry) === me;
+      const aw = m.a_points > m.b_points, bw = m.b_points > m.a_points;
+      return `<div class="battle-match${mine ? " mine" : ""}"><span class="${aw ? "win" : ""}">${esc(nm(m.a_entry))} ${m.a_points}</span>
+        <span class="muted">v</span><span class="${bw ? "win" : ""}">${m.b_points} ${esc(nm(m.b_entry))}</span></div>`;
+    }).join("");
+    const avgWin = w.a_avg > w.b_avg ? "a" : w.b_avg > w.a_avg ? "b" : "";
+    return `<tr><td>GW${w.gameweek}</td>
+      <td class="num${avgWin === "a" ? " win" : ""}">${w.a_avg ?? "-"}</td><td class="num${avgWin === "b" ? " win" : ""}">${w.b_avg ?? "-"}</td>
+      <td>${res || '<span class="muted">No cross games</span>'}</td></tr>`;
+  }).join("");
+  body.innerHTML = `
+    <div class="battle-head"><h3 style="margin:0">${lead}</h3></div>
+    <div class="battle-tiles">
+      ${tile("Cross-division games won", t.a_wins, t.b_wins, t.draws ? `${t.draws} drawn` : "")}
+      ${tile("Points scored in those games", t.a_points, t.b_points, "")}
+      ${tile("Weeks with the higher average", b.average_weeks.a, b.average_weeks.b, b.average_weeks.draw ? `${b.average_weeks.draw} level` : "")}
+    </div>
+    <div class="card race-card"><h3>Cross-division wins, running total</h3>${chart}</div>
+    <div class="card"><h3>Week by week</h3>
+      <table><thead><tr><th>GW</th><th class="num">${esc(aName)} avg</th><th class="num">${esc(bName)} avg</th><th>Cross-division games</th></tr></thead>
+      <tbody>${rows}</tbody></table></div>`;
+}
+
+function renderAllPlay(body, data, aName, bName) {
+  const me = String(myEntryId || "");
+  const luck = (v) => v > 0 ? `<span class="up">+${v}</span>` : v < 0 ? `<span class="down">${v}</span>` : '<span class="muted">0</span>';
+  body.innerHTML = `<div class="card"><h3>All-play-all · both divisions</h3>
+    <p class="muted" style="margin-top:0">Every team against every other team, every week. Ranked on win %, then total FPL points.</p>
+    <table><thead><tr><th>#</th><th>Manager</th><th>Div</th><th class="num">W</th><th class="num">D</th><th class="num">L</th>
+      <th class="num">Win %</th><th class="num">PF</th><th class="num" title="H2H points an average opponent each week would have given you">Exp</th>
+      <th class="num">Actual</th><th class="num" title="Actual minus expected H2H points">Luck</th></tr></thead>
+    <tbody>${data.all_play.map((r) => `<tr class="${String(r.entry_id) === me ? "mine" : ""}">
+      <td>${r.rank}</td><td>${mgrCell({ entry_id: r.entry_id, name: r.manager })}</td>
+      <td title="${esc(r.division === "A" ? aName : bName)}">${r.division}</td>
+      <td class="num">${r.won}</td><td class="num">${r.drawn}</td><td class="num">${r.lost}</td>
+      <td class="num"><b>${r.win_pct}</b></td><td class="num">${r.points_for}</td>
+      <td class="num">${r.expected_points}</td><td class="num">${r.actual_points}</td><td class="num">${luck(r.luck)}</td></tr>`).join("")}
+    </tbody></table></div>`;
+}
+
 views.records = async function () {
   const token = renderToken;
   app().innerHTML = "<h2>Hall of Fame</h2>" + loadingHtml();

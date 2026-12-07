@@ -894,6 +894,24 @@ def table(season_id: int | None = None) -> dict:
             return {"combined": [], "division_a": [], "division_b": [], **dmeta, "last_updated": last}
 
 
+@current_router.get("/race")
+def race(season_id: int | None = None) -> dict:
+    """The table replayed week by week, the A v B battle and the all-play-all table."""
+    empty = {"gameweeks": [], "managers": [], "battle": None, "all_play": []}
+    with Session(ENGINE) as s:
+        season = _resolve_season(s, season_id)
+        if season is None:
+            return empty
+        divs = _stage1_divisions(s, season)
+        dmeta = {}
+        if len(divs) == 2:
+            dmeta = {"division_a_name": divs[0].name, "division_b_name": divs[1].name}
+        try:
+            return {**custom_league.race(s, season), **dmeta}
+        except ValueError:
+            return {**empty, **dmeta}
+
+
 @current_router.get("/playoffs")
 def playoffs(season_id: int | None = None) -> dict:
     with Session(ENGINE) as s:

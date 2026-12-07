@@ -684,6 +684,122 @@ def standings(session: Session, season: Season) -> dict:
             "fixtures_total": len(fixtures)}
 
 
+# --- race: the table replayed week by week -----------------------------------
+def _ranked(rows: list[TeamRow]) -> dict[int, int]:
+    return {r.entry_id: i for i, r in enumerate(rows, start=1)}
+
+
+def compute_race(fixtures: list[dict], points: dict[tuple[int, int], int],
+                 finished: set[int], names: dict[int, str], divs: dict[int, str]) -> dict:
+    """Pure: replay the H2H table after every finished gameweek.
+
+    Returns, per gameweek that has at least one counted fixture:
+      * each team's rank in its division and in the combined table, and its
+        running H2H points (the "league race"),
+      * the Division A v Division B tally from cross-division fixtures only,
+        plus each division's average FPL score that week ("A v B"),
+      * an all-play-all table: every team played against every other team
+        every week, set against the real H2H points to give a luck figure.
+    Uses the same counting rules as compute_h2h_from_fixtures.
+    """
+    def counted(fx: dict) -> bool:
+        gw = fx["gameweek"]
+        return (gw in finished and (fx["home_entry"], gw) in points
+                and (fx["away_entry"], gw) in points)
+
+    gws = sorted({fx["gameweek"] for fx in fixtures if counted(fx)})
+    ids = sorted(names)
+    rank_div: dict[int, list[int]] = {e: [] for e in ids}
+    rank_all: dict[int, list[int]] = {e: [] for e in ids}
+    h2h: dict[int, list[int]] = {e: [] for e in ids}
+    for g in gws:
+        table = compute_h2h_from_fixtures(fixtures, points, {gw for gw in finished if gw <= g}, names, divs)
+        overall = _ranked(table)
+        per_div: dict[int, int] = {}
+        for d in ("A", "B"):
+            per_div |= _ranked([r for r in table if r.division == d])
+        for r in table:
+            rank_div[r.entry_id].append(per_div[r.entry_id])
+            rank_all[r.entry_id].append(overall[r.entry_id])
+            h2h[r.entry_id].append(r.h2h_points)
+
+    # --- A v B: cross-division fixtures, credited to the division, not the team
+    battle_weeks = []
+    tally = {"a_wins": 0, "b_wins": 0, "draws": 0, "a_points": 0, "b_points": 0}
+    avg_tally = {"a": 0, "b": 0, "draw": 0}
+    for g in gws:
+        wk = {"gameweek": g, "a_wins": 0, "b_wins": 0, "draws": 0, "matches": []}
+        for fx in fixtures:
+            if fx["gameweek"] != g or fx.get("kind") != "cross" or not counted(fx):
+                continue
+            h, a = fx["home_entry"], fx["away_entry"]
+            if divs.get(h) == "B":   # orient every cross game as A-side v B-side
+                h, a = a, h
+            if divs.get(h) != "A" or divs.get(a) != "B":
+                continue
+            pa, pb = points[(h, g)], points[(a, g)]
+            wk["matches"].append({"a_entry": h, "b_entry": a, "a_points": pa, "b_points": pb})
+            tally["a_points"] += pa; tally["b_points"] += pb
+            key = "a_wins" if pa > pb else "b_wins" if pb > pa else "draws"
+            wk[key] += 1; tally[key] += 1
+        a_scores = [points[(e, g)] for e in ids if divs.get(e) == "A" and (e, g) in points]
+        b_scores = [points[(e, g)] for e in ids if divs.get(e) == "B" and (e, g) in points]
+        wk["a_avg"] = round(sum(a_scores) / len(a_scores), 1) if a_scores else None
+        wk["b_avg"] = round(sum(b_scores) / len(b_scores), 1) if b_scores else None
+        if wk["a_avg"] is not None and wk["b_avg"] is not None:
+            avg_tally["a" if wk["a_avg"] > wk["b_avg"] else "b" if wk["b_avg"] > wk["a_avg"] else "draw"] += 1
+        wk["cum_a_wins"], wk["cum_b_wins"], wk["cum_draws"] = tally["a_wins"], tally["b_wins"], tally["draws"]
+        battle_weeks.append(wk)
+
+    # --- all-play-all: every team v every other team, every counted week
+    allplay = {e: {"won": 0, "drawn": 0, "lost": 0, "points_for": 0} for e in ids}
+    for g in gws:
+        scored = [(e, points[(e, g)]) for e in ids if (e, g) in points]
+        for e, p in scored:
+            allplay[e]["points_for"] += p
+            for o, q in scored:
+                if o == e:
+                    continue
+                allplay[e]["won" if p > q else "lost" if p < q else "drawn"] += 1
+    actual = {e: (h2h[e][-1] if h2h[e] else 0) for e in ids}
+    ap_rows = []
+    for e in ids:
+        a = allplay[e]
+        games = a["won"] + a["drawn"] + a["lost"]
+        # expected H2H points over the weeks actually played: the average
+        # points-per-game against the whole league, times the games played
+        played = len([g for g in gws if (e, g) in points])
+        ppg = (3 * a["won"] + a["drawn"]) / games if games else 0.0
+        expected = round(ppg * played, 1)
+        ap_rows.append({"entry_id": e, "manager": names[e], "division": divs.get(e, "?"),
+                        **a, "win_pct": round(100 * (a["won"] + a["drawn"] / 2) / games, 1) if games else 0.0,
+                        "expected_points": expected, "actual_points": actual[e],
+                        "luck": round(actual[e] - expected, 1)})
+    ap_rows.sort(key=lambda r: (r["win_pct"], r["points_for"]), reverse=True)
+    for i, r in enumerate(ap_rows, start=1):
+        r["rank"] = i
+
+    return {
+        "gameweeks": gws,
+        "managers": [{"entry_id": e, "manager": names[e], "division": divs.get(e, "?"),
+                      "rank_division": rank_div[e], "rank_combined": rank_all[e], "h2h_points": h2h[e]}
+                     for e in ids],
+        "battle": {"weeks": battle_weeks, "totals": tally, "average_weeks": avg_tally},
+        "all_play": ap_rows,
+    }
+
+
+def race(session: Session, season: Season) -> dict:
+    a_entries, b_entries = collect_divisions(session, season)
+    names = {e.entry_id: e.manager_name for e in a_entries + b_entries}
+    divs = {e.entry_id: "A" for e in a_entries} | {e.entry_id: "B" for e in b_entries}
+    fixtures = [{"gameweek": f.gameweek, "home_entry": f.home_entry, "away_entry": f.away_entry, "kind": f.kind}
+                for f in session.exec(select(Fixture).where(Fixture.season_id == season.id)).all()]
+    points = {(p.entry_id, p.gameweek): p.points
+              for p in session.exec(select(EntryPoints).where(EntryPoints.season_id == season.id)).all()}
+    return compute_race(fixtures, points, finished_gameweeks(session, season), names, divs)
+
+
 # --- playoffs ------------------------------------------------------------
 SEMI_GWS = [37]       # semi-finals decided on this gameweek
 FINAL_GW = 38         # final decided on this gameweek
